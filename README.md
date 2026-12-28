@@ -2,6 +2,8 @@
 
 A simple tap game for kids: keep the balloon off the ground, but don't tap it so high it flies off the top.
 
+![Keepy Uppy title screen](screenshots/title-screen.png)
+
 ## Play in a browser
 Open the GitHub Pages site for this repo, or open `index.html` in any browser.
 
