@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#7ecbff">
+<title>Keepy Uppy</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    overflow: hidden; background: #7ecbff;
+    font-family: "Comic Sans MS", "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    touch-action: none; -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const BEST_KEY = 'balloonKeeperBest';
+  const COLOR_KEY = 'balloonKeeperColor';
+  const MODE_KEY = 'balloonKeeperMode';
+  const RECORDS_KEY = 'keepyUppyRecords';
+
+  let W = 0, H = 0, DPR = 1;
+
+  // Game state: 'ready' | 'playing' | 'over' | 'records'
+  let state = 'ready';
+  let balloon, clouds, score, best = Number(localStorage.getItem(BEST_KEY) || 0);
+  let lastTime = 0, elapsed = 0, popAnim = 0, reason = '';
+  let buttons = [];          // clickable controls, rebuilt every frame while not playing
+  let overAt = 0;
+  let clearArmed = false;    // records screen: first tap arms "clear", second clears
+
+  // Balloon colors: [name, highlight, middle, shade]
+  const COLORS = [
+    { name: 'Red',    hi: '#ffd1e8', mid: '#ff5c8a', dark: '#c4215a' },
+    { name: 'Blue',   hi: '#d4ecff', mid: '#4aa8ff', dark: '#1f5fb8' },
+    { name: 'Yellow', hi: '#fff8cf', mid: '#ffd43b', dark: '#b98a00' },
+    { name: 'Green',  hi: '#dcffd3', mid: '#4cd964', dark: '#1f8a3a' },
+    { name: 'Purple', hi: '#eee2ff', mid: '#a66bff', dark: '#6a2fc4' },
+    { name: 'Orange', hi: '#ffe6cc', mid: '#ff9a3c', dark: '#c95a00' }
+  ];
+  let colorIndex = Math.max(0, COLORS.findIndex(c => c.name === localStorage.getItem(COLOR_KEY)));
+
+  // Modes.
+  //  gravity:     how quickly it falls (screen heights per second squared)
+  //  boost:       upward speed added per tap (screen heights per second)
+  //  maxUp:       cap on upward speed, so spamming taps can still fly it off the top
+  //  drift:       balloon gets sideways pushes and wanders left/right
+  //  tapAnywhere: tap counts anywhere on screen; otherwise the tap must land on the balloon
+  //  ramp:        extra speed per level inside a run (0 = no speed-up)
+  const MODES = {
+    toddler: { label: 'Toddler', gravity: 0.6,  boost: 0.55, maxUp: 1.6, drift: false, tapAnywhere: true,  ramp: 0 },
+    easy:    { label: 'Easy',    gravity: 0.45, boost: 0.35, maxUp: 0.8, drift: true,  tapAnywhere: true,  ramp: 0.05,
+               kickMin: 0.04, kickMax: 0.1,  wander: 0.25, maxSide: 0.14 },
+    medium:  { label: 'Medium',  gravity: 0.68, boost: 0.5,  maxUp: 1.2, drift: true,  tapAnywhere: false, ramp: 0.1,
+               kickMin: 0.07, kickMax: 0.16, wander: 0.45, maxSide: 0.24 },
+    hard:    { label: 'Hard',    gravity: 0.8,  boost: 0.55, maxUp: 1.6, drift: true,  tapAnywhere: false, ramp: 0.15,
+               kickMin: 0.1,  kickMax: 0.2,  wander: 0.6,  maxSide: 0.3 }
+  };
+  const MODE_ORDER = ['toddler', 'easy', 'medium', 'hard'];
+  let modeName = MODE_ORDER.includes(localStorage.getItem(MODE_KEY)) ? localStorage.getItem(MODE_KEY) : 'toddler';
+  function mode() { return MODES[modeName]; }
+
+  // Speed-up inside a run: every RAMP_SECONDS the level goes up one step (up to MAX_LEVEL).
+  const RAMP_SECONDS = 15, MAX_LEVEL = 10;
+  function level() { return Math.min(MAX_LEVEL, Math.floor(elapsed / RAMP_SECONDS)); }
+  function speedFactor() { return 1 + mode().ramp * level(); }
+
+  // ---------- Records (saved locally in this browser) ----------
+  function loadRecords() {
+    try { return JSON.parse(localStorage.getItem(RECORDS_KEY) || '[]'); } catch (_) { return []; }
+  }
+  function saveRecords(list) {
+    try { localStorage.setItem(RECORDS_KEY, JSON.stringify(list.slice(-300))); } catch (_) {}
+  }
+  function addRecord(rec) {
+    const list = loadRecords();
+    list.push(rec);
+    saveRecords(list);
+  }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (balloon && state !== 'playing') balloon.x = W / 2;
+  }
+
+  function floorY() { return H - Math.max(60, H * 0.12); }
+  function balloonRadius() { return Math.max(28, Math.min(W, H) * 0.075); }
+
+  function resetGame() {
+    balloon = {
+      x: W / 2,
+      y: H * 0.7,
+      vy: 0,
+      vxN: 0,               // sideways speed as a fraction of width per second
+      r: balloonRadius(),
+      wobble: 0
+    };
+    clouds = Array.from({ length: 5 }, () => newCloud(true));
+    score = 0;
+    elapsed = 0;
+    popAnim = 0;
+    reason = '';
+  }
+
+  function newCloud(anywhere) {
+    return {
+      x: anywhere ? Math.random() * W : W + 120,
+      y: Math.random() * H * 0.6,
+      s: 0.6 + Math.random() * 0.8,
+      speed: 12 + Math.random() * 18
+    };
+  }
+
+  function isOnBalloon(x, y) {
+    const dx = x - balloon.x, dy = y - balloon.y;
+    const reach = balloon.r * 1.5;
+    return dx * dx + dy * dy <= reach * reach;
+  }
+
+  // A successful tap: push up, and in drift modes also give a random sideways kick.
+  function flapBalloon() {
+    const m = mode();
+    balloon.vy = Math.max(-m.maxUp, balloon.vy - m.boost);
+    if (m.drift) {
+      const dir = Math.random() < 0.5 ? -1 : 1;
+      balloon.vxN = dir * (m.kickMin + Math.random() * (m.kickMax - m.kickMin)) * speedFactor();
+    }
+    popAnim = 1;
+    beep();
+  }
+
+  function startFlight() {
+    state = 'playing';
+    flapBalloon();
+  }
+
+  function endGame(why) {
+    state = 'over';
+    reason = why;
+    overAt = performance.now();
+    const finalScore = score;
+    addRecord({
+      t: Date.now(),
+      mode: modeName,
+      color: COLORS[colorIndex].name,
+      score: finalScore,
+      level: level() + 1,
+      reason: why
+    });
+    if (finalScore > best) {
+      best = finalScore;
+      try { localStorage.setItem(BEST_KEY, String(best)); } catch (_) {}
+    }
+  }
+
+  // Tap/click handling
+  function onPointer(e) {
+    if (e) e.preventDefault();
+    const x = e ? e.clientX : 0, y = e ? e.clientY : 0;
+
+    // Buttons (title, game-over and records screens)
+    if (state !== 'playing') {
+      for (const b of buttons) {
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          b.action();
+          return;
+        }
+      }
+    }
+
+    if (state === 'records') return;   // tapping elsewhere on the records screen does nothing
+
+    if (state === 'ready') { startFlight(); return; }
+
+    if (state === 'over') {
+      if (performance.now() - overAt < 600) return; // avoid accidental instant restart
+      resetGame();
+      startFlight();
+      return;
+    }
+
+    // playing
+    if (!mode().tapAnywhere && !isOnBalloon(x, y)) return; // must tap the balloon itself
+    flapBalloon();
+  }
+
+  function setColor(i) {
+    colorIndex = i;
+    try { localStorage.setItem(COLOR_KEY, COLORS[i].name); } catch (_) {}
+  }
+  function setMode(name) {
+    modeName = name;
+    try { localStorage.setItem(MODE_KEY, name); } catch (_) {}
+  }
+
+  // Tiny tap sound via WebAudio (no files needed).
+  let audioCtx = null;
+  function beep() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.value = 520 + Math.random() * 260;
+      g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.12);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + 0.13);
+    } catch (_) {}
+  }
+
+  canvas.addEventListener('pointerdown', onPointer);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.key === ' ') {
+      e.preventDefault();
+      if (state === 'playing') {
+        if (mode().tapAnywhere) flapBalloon();   // keyboard cannot aim at the balloon
+      } else if (state !== 'records') {
+        onPointer(null);
+      }
+    }
+  });
+  window.addEventListener('resize', resize);
+
+  function update(dt) {
+    // clouds always drift
+    for (const c of clouds) {
+      c.x -= c.speed * dt;
+      if (c.x < -160) Object.assign(c, newCloud(false));
+    }
+    popAnim = Math.max(0, popAnim - dt * 4);
+    if (state !== 'playing') {
+      // idle bob on title, game-over and records screens
+      balloon.wobble += dt;
+      return;
+    }
+
+    elapsed += dt;
+    score = Math.floor(elapsed * 10) / 10;
+
+    const b = balloon;
+    const m = mode();
+    b.vy += m.gravity * speedFactor() * dt;   // vy is in screen-heights per second
+    b.y += b.vy * H * dt;
+    b.wobble += dt * 3;
+
+    if (m.drift) {
+      // random wandering while it flies, plus damping so it stays trackable
+      const f = speedFactor();
+      b.vxN += (Math.random() - 0.5) * m.wander * f * dt;
+      b.vxN *= Math.exp(-0.6 * dt);
+      b.vxN = Math.max(-m.maxSide * f, Math.min(m.maxSide * f, b.vxN));
+      b.x += b.vxN * W * dt;
+      const margin = b.r * 1.1;
+      if (b.x < margin) { b.x = margin; b.vxN = Math.abs(b.vxN); }
+      if (b.x > W - margin) { b.x = W - margin; b.vxN = -Math.abs(b.vxN); }
+    }
+
+    const floor = floorY();
+    if (b.y + b.r >= floor) { b.y = floor - b.r; endGame('floor'); }
+    else if (b.y - b.r * 1.3 <= 0) { endGame('top'); }
+  }
+
+  function drawCloud(c) {
+    const s = c.s * Math.min(W, H) / 400;
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.scale(s, s);
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 30, 0, Math.PI * 2);
+    ctx.arc(34, -12, 38, 0, Math.PI * 2);
+    ctx.arc(72, 0, 28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#5bbcff');
+    g.addColorStop(1, '#d6f1ff');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    for (const c of clouds) drawCloud(c);
+
+    // floor: grass strip + dirt
+    const fy = floorY();
+    ctx.fillStyle = '#8bd65a';
+    ctx.fillRect(0, fy, W, H - fy);
+    ctx.fillStyle = '#6fbf3e';
+    ctx.fillRect(0, fy, W, Math.max(10, H * 0.015));
+    ctx.fillStyle = '#c98b4d';
+    ctx.fillRect(0, fy + Math.max(10, H * 0.015), W, H);
+  }
+
+  function drawBalloon() {
+    const b = balloon;
+    const col = COLORS[colorIndex];
+    const bob = state === 'playing' ? 0 : Math.sin(b.wobble * 2) * 6;
+    const sway = state === 'playing' && mode().drift ? 0 : Math.sin(b.wobble) * 4;
+    const x = b.x + sway;
+    const y = b.y + bob;
+    const r = b.r * (1 + popAnim * 0.08);
+    const rx = r * 0.9, ry = r * 1.15;
+
+    // string
+    ctx.strokeStyle = '#4a4a4a';
+    ctx.lineWidth = Math.max(2, r * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(x, y + ry);
+    ctx.bezierCurveTo(x - 20, y + ry + r * 0.6, x + 20, y + ry + r * 1.2, x, y + ry + r * 1.8);
+    ctx.stroke();
+
+    // body
+    const grad = ctx.createRadialGradient(x - rx * 0.35, y - ry * 0.4, r * 0.1, x, y, ry);
+    grad.addColorStop(0, col.hi);
+    grad.addColorStop(0.4, col.mid);
+    grad.addColorStop(1, col.dark);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // knot
+    ctx.fillStyle = col.dark;
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.12, y + ry - 2);
+    ctx.lineTo(x + r * 0.12, y + ry - 2);
+    ctx.lineTo(x, y + ry + r * 0.14);
+    ctx.closePath();
+    ctx.fill();
+
+    // shine
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.beginPath();
+    ctx.ellipse(x - rx * 0.4, y - ry * 0.35, rx * 0.18, ry * 0.28, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // face
+    const ey = y - ry * 0.05;
+    ctx.fillStyle = '#2b2b2b';
+    ctx.beginPath();
+    ctx.arc(x - rx * 0.3, ey, Math.max(2, r * 0.07), 0, Math.PI * 2);
+    ctx.arc(x + rx * 0.3, ey, Math.max(2, r * 0.07), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#2b2b2b';
+    ctx.lineWidth = Math.max(2, r * 0.05);
+    ctx.beginPath();
+    if (state === 'over') {
+      ctx.arc(x, ey + ry * 0.45, rx * 0.22, Math.PI * 1.15, Math.PI * 1.85);   // sad
+    } else {
+      ctx.arc(x, ey + ry * 0.2, rx * 0.22, 0.15 * Math.PI, 0.85 * Math.PI);    // happy
+    }
+    ctx.stroke();
+  }
+
+  function centerText(lines) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let y = H * 0.16;
+    for (const [text, size, color] of lines) {
+      ctx.font = `bold ${size}px "Comic Sans MS", "Trebuchet MS", system-ui, sans-serif`;
+      ctx.lineWidth = Math.max(4, size * 0.14);
+      ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+      ctx.strokeText(text, W / 2, y);
+      ctx.fillStyle = color;
+      ctx.fillText(text, W / 2, y);
+      y += size * 1.3;
+    }
+    return y;
+  }
+
+  // Rounded rectangle helper
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // Small labelled pill button; records its click area.
+  function pillButton(x, y, w, h, label, action, selected) {
+    ctx.fillStyle = selected ? '#fff8c4' : 'rgba(255,255,255,0.75)';
+    roundRect(x, y, w, h, h / 2);
+    ctx.fill();
+    if (selected) { ctx.lineWidth = 4; ctx.strokeStyle = '#2b6cb0'; ctx.stroke(); }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `bold ${Math.max(14, Math.min(h * 0.42, w / 5.2))}px "Comic Sans MS", system-ui, sans-serif`;
+    ctx.fillStyle = '#2b2b2b';
+    ctx.fillText(label, x + w / 2, y + h / 2);
+    buttons.push({ x, y, w, h, action });
+  }
+
+  // Draws the four mode buttons and color swatches; records their click areas.
+  function drawControls() {
+    buttons = [];
+    const gap = 10;
+    const totalAvail = Math.min(W * 0.94, 640);
+    const btnW = (totalAvail - gap * (MODE_ORDER.length - 1)) / MODE_ORDER.length;
+    const btnH = Math.max(44, H * 0.06);
+    const rowY = H * 0.38;
+    let bx = W / 2 - totalAvail / 2;
+    for (const name of MODE_ORDER) {
+      pillButton(bx, rowY, btnW, btnH, MODES[name].label, () => setMode(name), modeName === name);
+      bx += btnW + gap;
+    }
+
+    // color swatches
+    const sr = Math.max(18, Math.min(W, H) * 0.035);
+    const spacing = sr * 2.6;
+    const swRowY = rowY + btnH + sr * 1.6;
+    const swTotal = COLORS.length * spacing - (spacing - sr * 2);
+    let sx = W / 2 - swTotal / 2 + sr;
+    COLORS.forEach((c, i) => {
+      const cx = sx + i * spacing, cy = swRowY + sr;
+      const g = ctx.createRadialGradient(cx - sr * 0.35, cy - sr * 0.4, sr * 0.1, cx, cy, sr);
+      g.addColorStop(0, c.hi);
+      g.addColorStop(0.5, c.mid);
+      g.addColorStop(1, c.dark);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, sr, 0, Math.PI * 2);
+      ctx.fill();
+      if (i === colorIndex) {
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(cx, cy, sr + 6, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#2b2b2b';
+        ctx.beginPath();
+        ctx.arc(cx, cy, sr + 9, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      buttons.push({ x: cx - sr - 8, y: cy - sr - 8, w: sr * 2 + 16, h: sr * 2 + 16, action: () => setColor(i) });
+    });
+  }
+
+  // Top-left "Records" button on title and game-over screens.
+  function drawRecordsButton() {
+    const w = Math.min(W * 0.34, 140), h = 40;
+    pillButton(12, 12, w, h, 'Records', () => { state = 'records'; clearArmed = false; }, false);
+  }
+
+  function fmtDate(t) {
+    const d = new Date(t);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  function drawRecordsScreen() {
+    buttons = [];
+    const records = loadRecords();
+    const pad = Math.max(16, W * 0.05);
+    const px = pad, py = H * 0.08, pw = W - pad * 2, ph = H * 0.84;
+
+    // panel
+    ctx.fillStyle = 'rgba(255,255,255,0.94)';
+    roundRect(px, py, pw, ph, 18);
+    ctx.fill();
+
+    const rowSize = Math.max(13, Math.min(H * 0.028, 18));
+    const lh = rowSize * 1.55;
+    let y = py + rowSize * 1.2;
+    const left = px + 18;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#2b2b2b';
+    ctx.font = `bold ${rowSize * 1.5}px "Comic Sans MS", system-ui, sans-serif`;
+    ctx.fillText('My Records', left, y);
+    y += lh * 1.2;
+
+    // totals
+    const totalSecs = records.reduce((s, r) => s + (r.score || 0), 0);
+    ctx.font = `${rowSize}px "Comic Sans MS", system-ui, sans-serif`;
+    ctx.fillText(`Games: ${records.length}  ·  Time: ${Math.round(totalSecs / 60)} min`, left, y);
+    y += lh * 1.3;
+
+    // best per mode
+    ctx.font = `bold ${rowSize}px "Comic Sans MS", system-ui, sans-serif`;
+    ctx.fillText('Best by mode', left, y);
+    y += lh;
+    ctx.font = `${rowSize}px "Comic Sans MS", system-ui, sans-serif`;
+    for (const name of MODE_ORDER) {
+      const mine = records.filter(r => r.mode === name);
+      const top = mine.length ? Math.max(...mine.map(r => r.score)).toFixed(1) + 's' : '-';
+      ctx.fillText(`${MODES[name].label}`, left, y);
+      ctx.fillText(`best ${top}`, left + pw * 0.36, y);
+      ctx.fillText(`${mine.length} played`, left + pw * 0.66, y);
+      y += lh;
+    }
+    y += lh * 0.4;
+
+    // recent runs, newest first
+    ctx.font = `bold ${rowSize}px "Comic Sans MS", system-ui, sans-serif`;
+    ctx.fillText('Recent games', left, y);
+    y += lh;
+    ctx.font = `${rowSize * 0.95}px "Comic Sans MS", system-ui, sans-serif`;
+    const recent = records.slice(-8).reverse();
+    if (recent.length === 0) {
+      ctx.fillText('No games yet. Go play!', left, y);
+      y += lh;
+    }
+    for (const r of recent) {
+      const label = MODES[r.mode] ? MODES[r.mode].label : r.mode;
+      ctx.fillText(fmtDate(r.t), left, y);
+      ctx.fillText(label, left + pw * 0.36, y);
+      ctx.fillText(`${r.score.toFixed(1)}s`, left + pw * 0.6, y);
+      ctx.fillText(`L${r.level}`, left + pw * 0.8, y);
+      y += lh;
+    }
+
+    // bottom buttons
+    const btnH = 44, btnW = Math.min(pw * 0.4, 170);
+    const by = py + ph - btnH - 14;
+    pillButton(px + 14, by, btnW, btnH, 'Back', () => { state = 'ready'; clearArmed = false; }, false);
+    pillButton(px + pw - btnW - 14, by, btnW, btnH,
+      clearArmed ? 'Tap again!' : 'Clear',
+      () => {
+        if (clearArmed) { saveRecords([]); clearArmed = false; }
+        else clearArmed = true;
+      }, clearArmed);
+  }
+
+  function drawHUD() {
+    if (state === 'playing') {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      const size = Math.max(28, Math.min(W, H) * 0.06);
+      ctx.font = `bold ${size}px "Comic Sans MS", system-ui, sans-serif`;
+      ctx.lineWidth = size * 0.12;
+      ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+      const txt = `${score.toFixed(1)}s`;
+      ctx.strokeText(txt, W / 2, 16);
+      ctx.fillStyle = '#fff';
+      ctx.fillText(txt, W / 2, 16);
+      if (mode().ramp > 0) {
+        ctx.textAlign = 'left';
+        ctx.font = `bold ${Math.max(16, size * 0.5)}px "Comic Sans MS", system-ui, sans-serif`;
+        ctx.fillText(`Level ${level() + 1}`, 12, 16);
+        ctx.textAlign = 'center';
+      }
+      if (!mode().tapAnywhere) {
+        const small = Math.max(16, size * 0.5);
+        ctx.font = `bold ${small}px "Comic Sans MS", system-ui, sans-serif`;
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.fillText(`${mode().label.toUpperCase()}: tap the balloon!`, W / 2, 16 + size * 1.2);
+      }
+    }
+  }
+
+  function drawOverlay() {
+    if (state === 'ready') {
+      const modeLine = mode().tapAnywhere ? 'Tap to float it up!' : 'Tap the balloon itself!';
+      centerText([
+        ['Keepy Uppy', Math.max(36, H * 0.07), '#fff'],
+        [modeLine, Math.max(22, H * 0.035), '#fff8c4'],
+        ['Keep it off the ground,', Math.max(18, H * 0.028), '#fff'],
+        ['but don\'t tap too much!', Math.max(18, H * 0.028), '#fff']
+      ]);
+      drawControls();
+      drawRecordsButton();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `bold ${Math.max(18, H * 0.028)}px "Comic Sans MS", system-ui, sans-serif`;
+      ctx.fillStyle = '#fff';
+      ctx.fillText('Tap anywhere to start', W / 2, H * 0.84 - 40);
+    } else if (state === 'over') {
+      const why = reason === 'floor' ? 'Oops! It touched the ground.' : 'Whoosh! It flew away!';
+      centerText([
+        ['Game Over', Math.max(40, H * 0.075), '#fff'],
+        [why, Math.max(20, H * 0.03), '#fff8c4'],
+        [`Score: ${score.toFixed(1)}s`, Math.max(26, H * 0.045), '#fff'],
+        [`Best: ${best.toFixed(1)}s`, Math.max(22, H * 0.035), '#fff8c4']
+      ]);
+      drawControls();
+      drawRecordsButton();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `bold ${Math.max(22, H * 0.035)}px "Comic Sans MS", system-ui, sans-serif`;
+      ctx.fillStyle = '#fff';
+      ctx.fillText('Tap to play again', W / 2, H * 0.84 - 40);
+    }
+  }
+
+  function frame(t) {
+    const dt = Math.min(0.033, (t - (lastTime || t)) / 1000);
+    lastTime = t;
+    if (!balloon) resetGame();
+    update(dt);
+    drawBackground();
+    drawBalloon();
+    drawHUD();
+    if (state === 'records') drawRecordsScreen();
+    else drawOverlay();
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  resetGame();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

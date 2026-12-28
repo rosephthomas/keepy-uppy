@@ -1,0 +1,6 @@
+{
+  "appId": "com.roseserver.balloonkeeper",
+  "appName": "Keepy Uppy",
+  "webDir": "www",
+  "server": { "androidScheme": "https" }
+}

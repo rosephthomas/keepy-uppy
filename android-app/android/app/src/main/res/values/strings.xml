@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Keepy Uppy</string>
+    <string name="title_activity_main">Keepy Uppy</string>
+    <string name="package_name">com.roseserver.balloonkeeper</string>
+    <string name="custom_url_scheme">com.roseserver.balloonkeeper</string>
+</resources>
