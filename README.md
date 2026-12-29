@@ -13,7 +13,7 @@ Open the GitHub Pages site for this repo, or open `index.html` in any browser.
 - **Medium:** more drift, tap the balloon itself.
 - **Hard:** the most drift, tap the balloon itself.
 
-Easy, Medium and Hard speed up every 15 seconds. Pick a balloon color on the title screen. The Records screen shows your past games, saved only on your device.
+Easy, Medium and Hard speed up every 15 seconds. Pick a balloon color on the title screen. The Sound button turns the music and sound effects on or off. The Records screen shows your past games, saved only on your device.
 
 ## Android app
 Download the APK from the latest Release and install it. Android will ask you to allow installs from this source once.
