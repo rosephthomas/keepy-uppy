@@ -8,7 +8,7 @@ A simple tap game for kids: keep the balloon off the ground, but don't tap it so
 Open the GitHub Pages site for this repo, or open `index.html` in any browser.
 
 ## Modes
-- **Toddler:** up and down only, tap anywhere.
+- **Toddler:** up and down only, tap anywhere. The balloon bounces off the top instead of ending the run, and you need to let it fall a bit before the next tap counts.
 - **Easy:** gentle sideways drift, tap anywhere.
 - **Medium:** more drift, tap the balloon itself.
 - **Hard:** the most drift, tap the balloon itself.

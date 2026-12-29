@@ -58,7 +58,8 @@
   //  tapAnywhere: tap counts anywhere on screen; otherwise the tap must land on the balloon
   //  ramp:        extra speed per level inside a run (0 = no speed-up)
   const MODES = {
-    toddler: { label: 'Toddler', gravity: 0.35, boost: 0.35, maxUp: 0.2, drift: false, tapAnywhere: true,  ramp: 0 },
+    toddler: { label: 'Toddler', gravity: 0.35, boost: 0.35, maxUp: 0.2, drift: false, tapAnywhere: true,  ramp: 0,
+               bounceTop: true },
     easy:    { label: 'Easy',    gravity: 0.45, boost: 0.35, maxUp: 0.8, drift: true,  tapAnywhere: true,  ramp: 0.05,
                kickMin: 0.04, kickMax: 0.1,  wander: 0.25, maxSide: 0.14 },
     medium:  { label: 'Medium',  gravity: 0.68, boost: 0.5,  maxUp: 1.2, drift: true,  tapAnywhere: false, ramp: 0.1,
@@ -135,6 +136,8 @@
   // A successful tap: push up, and in drift modes also give a random sideways kick.
   function flapBalloon() {
     const m = mode();
+    // After a bounce off the top, taps don't count until the balloon has fallen a bit.
+    if (balloon.lockUntilY && balloon.y < balloon.lockUntilY) return;
     balloon.vy = Math.max(-m.maxUp, balloon.vy - m.boost);
     if (m.drift) {
       const dir = Math.random() < 0.5 ? -1 : 1;
@@ -371,7 +374,17 @@
 
     const floor = floorY();
     if (b.y + b.r >= floor) { b.y = floor - b.r; loseSound(); endGame('floor'); }
-    else if (b.y - b.r * 1.3 <= 0) { state = 'flyaway'; reason = 'top'; b.flyT = 0; loseSound(); }
+    else if (b.y - b.r * 1.3 <= 0) {
+      if (m.bounceTop) {
+        // Toddler: bounce off the top instead of losing, then wait for a short fall before the next tap.
+        b.y = b.r * 1.3;
+        b.vy = 0.02;
+        b.lockUntilY = b.y + 0.1 * H;
+        beep();
+      } else {
+        state = 'flyaway'; reason = 'top'; b.flyT = 0; loseSound();
+      }
+    }
   }
 
   function drawCloud(c) {
